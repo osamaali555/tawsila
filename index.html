@@ -600,7 +600,7 @@
                     <div>
                         <label class="block text-xs font-bold text-slate-700 mb-1">كلمة المرور</label>
                         <div class="relative">
-                            <input type="password" id="auth-password" required minlength="4"
+                            <input type="password" id="auth-password" required minlength="6"
                                 class="w-full pl-11 pr-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-bold focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-100 text-right"
                                 placeholder="أدخل كلمة المرور الخاصة بحسابك">
                             <button type="button" onclick="toggleAuthPasswordVisibility()" title="إظهار / إخفاء كلمة المرور"
@@ -608,6 +608,8 @@
                                 <i id="auth-password-eye" class="fa-solid fa-eye"></i>
                             </button>
                         </div>
+                        <p id="auth-password-hint" class="text-[10px] font-semibold text-slate-400 mt-1">اختر كلمة مرور قوية (6 أحرف أو أرقام على الأقل) لحماية حسابك</p>
+                    </div>
                         <p id="auth-password-hint" class="text-[10px] font-semibold text-slate-400 mt-1">اختر كلمة مرور قوية (4 أحرف أو أرقام على الأقل) لحماية حسابك</p>
                     </div>
 
@@ -770,10 +772,10 @@
     <!-- ==================== TOAST NOTIFICATION ==================== -->
     <div id="toast-container" class="fixed bottom-5 left-1/2 -translate-x-1/2 z-[70] flex flex-col gap-2 w-[90%] max-w-sm pointer-events-none"></div>
 
-    <!-- ==================== APPLICATION JAVASCRIPT (FIREBASE + PASSWORD + STRICT ID OCR + CASCADE DELETE) ==================== -->
+    <!-- ==================== APPLICATION JAVASCRIPT (FIREBASE AUTH + STRICT ID OCR + CASCADE DELETE) ==================== -->
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
-        import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
         import { getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc, onSnapshot, collection } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
         // ==========================================================
@@ -897,6 +899,13 @@
             return doc(db, 'artifacts', appId, 'public', 'data', 'meta', 'init');
         }
 
+        function adminDocRef(uid) {
+            return doc(db, 'artifacts', appId, 'admins', uid);
+        }
+
+        const AUTH_EMAIL_DOMAIN = 'fisekketak.app'; // دومين وهمي، الإيميل بيتبني من رقم الموبايل
+        function phoneToEmail(phone) { return `${phone}@${AUTH_EMAIL_DOMAIN}`; }
+
         function serializeTripForFirestore(trip) {
             const { routeCoords, ...rest } = trip;
             return {
@@ -1018,9 +1027,26 @@
             if (!firebaseAuthUser) return;
             const defaults = getDefaultTrips();
             for (const trip of defaults) {
-                await setDoc(tripDocRef(trip.id), serializeTripForFirestore(trip));
+                await setDoc(tripDocRef(trip.id), serializeTripForFirestore({ ...trip, ownerUid: firebaseAuthUser.uid }));
             }
             await setDoc(metaInitDocRef(), { seeded: true, updatedAt: Date.now() });
+        }
+
+        let unsubTrips = null, unsubOwnDoc = null, unsubUsers = null;
+
+        function handleFirebaseInitError(err) {
+            console.error('Firebase init failed:', err);
+            isCloudReady = false;
+            const code = err?.code || '';
+            if (code.includes('unauthorized-domain')) {
+                updateCloudBadge('error', 'أضف الدومين في Firebase');
+                showToast('أضف دومين موقعك في Firebase Authorized Domains', 'error');
+            } else {
+                updateCloudBadge('error', 'وضع محلي');
+                showToast('تعذر الاتصال بالسحابة: ' + (err?.message || ''), 'error');
+            }
+            state.trips = getDefaultTrips();
+            renderAll();
         }
 
         async function initFirebaseAndSync() {
@@ -1029,37 +1055,79 @@
                 firebaseApp = initializeApp(firebaseConfig);
                 db = getFirestore(firebaseApp);
                 auth = getAuth(firebaseApp);
+                onAuthStateChanged(auth, handleAuthStateChange);
+            } catch (err) {
+                handleFirebaseInitError(err);
+            }
+        }
 
-                if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
-                    const cred = await signInWithCustomToken(auth, __initial_auth_token);
-                    firebaseAuthUser = cred.user;
-                } else {
-                    const cred = await signInAnonymously(auth);
-                    firebaseAuthUser = cred.user;
-                }
-
-                isCloudReady = true;
-                updateCloudBadge('connected');
-
+        async function handleAuthStateChange(user) {
+            // لو مفيش مستخدم: ندخل كزائر مجهول (للتصفح فقط)
+            if (!user) {
                 try {
-                    const sessionSnap = await getDoc(sessionDocRef());
-                    if (sessionSnap.exists()) {
-                        state.currentUser = sessionSnap.data();
+                    if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                        await signInWithCustomToken(auth, __initial_auth_token);
+                    } else {
+                        await signInAnonymously(auth);
                     }
                 } catch (err) {
-                    console.warn('Could not load saved session:', err);
+                    handleFirebaseInitError(err);
                 }
+                return;
+            }
 
+            firebaseAuthUser = user;
+            isCloudReady = true;
+            updateCloudBadge('connected');
+
+            if (unsubOwnDoc) { unsubOwnDoc(); unsubOwnDoc = null; }
+            if (unsubUsers) { unsubUsers(); unsubUsers = null; }
+            state.users = [];
+            state.currentUser = null;
+            state.isAdminUnlocked = false;
+
+            if (!user.isAnonymous) {
+                // هل هو أدمن؟ (وجود مستند admins/{uid})
                 try {
-                    const initSnap = await getDoc(metaInitDocRef());
-                    if (!initSnap.exists()) {
-                        await seedDemoTripsToFirestore();
-                    }
-                } catch (err) {
-                    console.warn('Seed check warning:', err);
-                }
+                    const adminSnap = await getDoc(adminDocRef(user.uid));
+                    state.isAdminUnlocked = adminSnap.exists();
+                } catch (e) { state.isAdminUnlocked = false; }
 
-                onSnapshot(
+                // المستخدم يتابع مستنده الشخصي فقط
+                unsubOwnDoc = onSnapshot(
+                    userDocRef(user.uid),
+                    (snap) => {
+                        state.currentUser = snap.exists() ? snap.data() : null;
+                        renderAll();
+                    },
+                    (err) => console.warn('Own profile sync error:', err)
+                );
+
+                // الأدمن فقط يتابع كل المستخدمين ويزرع الرحلات التجريبية
+                if (state.isAdminUnlocked) {
+                    try {
+                        const initSnap = await getDoc(metaInitDocRef());
+                        if (!initSnap.exists()) await seedDemoTripsToFirestore();
+                    } catch (err) {
+                        console.warn('Seed check warning:', err);
+                    }
+                    unsubUsers = onSnapshot(
+                        usersCollectionRef(),
+                        (snapshot) => {
+                            state.users = snapshot.docs.map(d => d.data());
+                            renderAll();
+                            if (!document.getElementById('users-db-modal').classList.contains('hidden')) {
+                                renderUsersDatabaseList();
+                            }
+                        },
+                        (error) => console.error('Users sync error:', error)
+                    );
+                }
+            }
+
+            // الرحلات: listener واحد فقط طول عمر الصفحة
+            if (!unsubTrips) {
+                unsubTrips = onSnapshot(
                     tripsCollectionRef(),
                     (snapshot) => {
                         const loadedTrips = [];
@@ -1076,46 +1144,8 @@
                         showToast('تعذر مزامنة الرحلات مع السحابة', 'error');
                     }
                 );
-
-                onSnapshot(
-                    usersCollectionRef(),
-                    (snapshot) => {
-                        const loadedUsers = [];
-                        snapshot.forEach((docSnap) => {
-                            loadedUsers.push(docSnap.data());
-                        });
-                        state.users = loadedUsers;
-                        if (state.currentUser) {
-                            const refreshed = loadedUsers.find(u => u.id === state.currentUser.id);
-                            if (refreshed) {
-                                state.currentUser = refreshed;
-                            } else {
-                                state.currentUser = null;
-                            }
-                        }
-                        renderAll();
-                        if (!document.getElementById('users-db-modal').classList.contains('hidden') && state.isAdminUnlocked) {
-                            renderUsersDatabaseList();
-                        }
-                    },
-                    (error) => {
-                        console.error('Users sync error:', error);
-                    }
-                );
-            } catch (err) {
-                console.error('Firebase init failed:', err);
-                isCloudReady = false;
-                const code = err?.code || '';
-                if (code.includes('unauthorized-domain')) {
-                    updateCloudBadge('error', 'أضف الدومين في Firebase');
-                    showToast('أضف دومين موقعك في Firebase Authorized Domains', 'error');
-                } else {
-                    updateCloudBadge('error', 'وضع محلي');
-                    showToast('تعذر الاتصال بالسحابة: ' + (err?.message || ''), 'error');
-                }
-                state.trips = getDefaultTrips();
-                renderAll();
             }
+            renderAll();
         }
 
         function isMyBooking(booking) {
@@ -1131,6 +1161,7 @@
         }
 
         function resetDemoDataConfirm() {
+            if (!state.isAdminUnlocked) { showToast('هذه العملية للأدمن فقط', 'error'); return; }
             openConfirmModal(
                 'إعادة ضبط البيانات التجريبية',
                 'سيتم استرجاع الرحلات الافتراضية على السحابة لجميع المستخدمين، هل تريد المتابعة؟',
@@ -2028,6 +2059,7 @@
                         driverName,
                         driverUserId: state.currentUser.id,
                         driverPhone: state.currentUser.phone,
+                        ownerUid: state.currentUser.id,
                         time,
                         basePrice,
                         totalSeats,
@@ -2595,18 +2627,6 @@
             return { valid: true, phone, error: '' };
         }
 
-        async function hashPassword(password) {
-            const raw = String(password || '');
-            if (window.crypto && window.crypto.subtle) {
-                const encoder = new TextEncoder();
-                const data = encoder.encode('tawsila_salt_' + raw);
-                const hashBuffer = await window.crypto.subtle.digest('SHA-256', data);
-                const hashArray = Array.from(new Uint8Array(hashBuffer));
-                return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
-            }
-            return btoa(unescape(encodeURIComponent('tawsila_salt_' + raw)));
-        }
-
         function toggleAuthPasswordVisibility() {
             const input = document.getElementById('auth-password');
             const eye = document.getElementById('auth-password-eye');
@@ -2692,7 +2712,7 @@
                 nameInput.required = true;
                 titleEl.textContent = 'إنشاء حساب جديد';
                 if (passwordInput) passwordInput.placeholder = 'أنشئ كلمة مرور لحماية حسابك';
-                if (passwordHint) passwordHint.textContent = 'اختر كلمة مرور قوية (4 أحرف أو أرقام على الأقل) لحماية حسابك';
+                if (passwordHint) passwordHint.textContent = 'اختر كلمة مرور قوية (6 أحرف أو أرقام على الأقل) لحماية حسابك';
                 if (submitBtn) submitBtn.innerHTML = `<i class="fa-solid fa-user-check"></i><span>إنشاء الحساب وتوثيق الهوية</span>`;
             } else {
                 logTab.className = 'py-2 rounded-xl text-xs font-extrabold bg-white text-emerald-700 shadow-sm transition';
@@ -2908,41 +2928,28 @@
             e.preventDefault();
             if (state.isVerifyingId) return;
 
-            const rawPhone = document.getElementById('auth-phone').value;
-            const phoneCheck = validateEgyptianPhone(rawPhone);
-            if (!phoneCheck.valid) {
-                showToast(phoneCheck.error, 'error');
-                return;
-            }
+            const phoneCheck = validateEgyptianPhone(document.getElementById('auth-phone').value);
+            if (!phoneCheck.valid) { showToast(phoneCheck.error, 'error'); return; }
             const phone = phoneCheck.phone;
 
             const rawPassword = document.getElementById('auth-password').value;
-            if (!rawPassword || rawPassword.length < 4) {
-                showToast('كلمة المرور يجب أن تتكون من 4 أحرف أو أرقام على الأقل', 'error');
+            if (!rawPassword || rawPassword.length < 6) {
+                showToast('كلمة المرور يجب أن تتكون من 6 أحرف أو أرقام على الأقل', 'error');
                 return;
             }
-            const passwordHash = await hashPassword(rawPassword);
+            if (!auth) { showToast('جاري الاتصال بالسحابة، حاول بعد لحظة', 'error'); return; }
 
             let authenticatedUser = null;
 
             if (state.authMode === 'register') {
                 const name = document.getElementById('auth-name').value.trim();
-                if (name.length < 3) {
-                    showToast('من فضلك اكتب اسمك بالكامل', 'error');
-                    return;
-                }
+                if (name.length < 3) { showToast('من فضلك اكتب اسمك بالكامل', 'error'); return; }
                 if (!state.pendingIdPhotoDataUrl || !state.pendingIdOcrImageUrl) {
                     showToast('صورة البطاقة الشخصية مطلوبة لتوثيق الحساب', 'error');
                     return;
                 }
 
-                const existing = state.users.find(u => u.phone === phone);
-                if (existing) {
-                    showToast('هذا الرقم مسجل بالفعل! يمكنك تسجيل الدخول به باستخدام كلمة المرور', 'info');
-                    switchAuthTab('login');
-                    return;
-                }
-
+                // 1) فحص البطاقة أولاً (قبل إنشاء أي حساب)
                 const submitBtn = document.getElementById('auth-submit-btn');
                 state.isVerifyingId = true;
                 submitBtn.disabled = true;
@@ -2959,11 +2966,10 @@
                         showToast('مرفوض: الصورة المرفقة ليست بطاقة شخصية واضحة', 'error');
                         return;
                     }
-
                     showIdVerifyStatus('success', 'تم التحقق من بيانات البطاقة الشخصية بنجاح');
                 } catch (err) {
                     console.error('OCR ID Verification Error:', err);
-                    showIdVerifyStatus('error', `تعذر فحص البطاقة (${escapeHtml(err.message)}). تأكد من الاتصال بالإنترنت وحاول مرة أخرى.`);
+                    showIdVerifyStatus('error', `تعذر فحص البطاقة (${escapeHtml(err.message)}). تأكد من الاتصال وحاول مرة أخرى.`);
                     showToast('فشل التحقق من البطاقة، لم يتم إنشاء الحساب', 'error');
                     return;
                 } finally {
@@ -2972,54 +2978,57 @@
                     submitBtn.innerHTML = `<i class="fa-solid fa-user-check"></i><span>إنشاء الحساب وتوثيق الهوية</span>`;
                 }
 
-                authenticatedUser = {
-                    id: 'usr-' + Date.now(),
-                    name,
-                    phone,
-                    passwordHash,
-                    role: state.authRole || 'passenger',
-                    idPhoto: state.pendingIdPhotoDataUrl,
-                    verified: true,
-                    idVersion: 2,
-                    createdAt: Date.now()
-                };
-
-                if (firebaseAuthUser) {
-                    try {
-                        await setDoc(userDocRef(authenticatedUser.id), authenticatedUser);
-                    } catch (err) {
-                        console.error('Error saving user to Firestore:', err);
-                        showToast('تعذر حفظ الحساب على السحابة، تحقق من الاتصال', 'error');
-                        return;
+                // 2) إنشاء حساب Firebase ثم مستند الملف الشخصي
+                let cred = null;
+                try {
+                    cred = await createUserWithEmailAndPassword(auth, phoneToEmail(phone), rawPassword);
+                    const profile = {
+                        id: cred.user.uid,
+                        ownerUid: cred.user.uid,
+                        name,
+                        phone,
+                        role: state.authRole || 'passenger',
+                        idPhoto: state.pendingIdPhotoDataUrl,
+                        verified: true,
+                        idVersion: 2,
+                        createdAt: Date.now()
+                    };
+                    await setDoc(userDocRef(cred.user.uid), profile);
+                    authenticatedUser = profile;
+                } catch (err) {
+                    console.error('Register error:', err);
+                    if (cred?.user) { try { await cred.user.delete(); } catch (e2) {} }
+                    if (err.code === 'auth/email-already-in-use') {
+                        showToast('هذا الرقم مسجل بالفعل! سجّل الدخول بكلمة المرور', 'info');
+                        switchAuthTab('login');
+                    } else if (err.code === 'auth/weak-password') {
+                        showToast('كلمة المرور ضعيفة، استخدم 6 أحرف أو أكثر', 'error');
+                    } else {
+                        showToast('تعذر إنشاء الحساب، حاول مرة أخرى', 'error');
                     }
-                } else {
-                    state.users.push(authenticatedUser);
-                }
-            } else {
-                const existing = state.users.find(u => u.phone === phone);
-                if (!existing) {
-                    showToast('رقم الموبايل غير مسجل لدينا. أنشئ حساباً جديداً أولاً', 'error');
-                    switchAuthTab('register');
                     return;
                 }
-
-                if (existing.passwordHash) {
-                    if (existing.passwordHash !== passwordHash) {
-                        showToast('كلمة المرور غير صحيحة، تأكد منها وحاول مرة أخرى', 'error');
+            } else {
+                // تسجيل الدخول
+                try {
+                    const cred = await signInWithEmailAndPassword(auth, phoneToEmail(phone), rawPassword);
+                    const snap = await getDoc(userDocRef(cred.user.uid));
+                    if (!snap.exists()) {
+                        await signOut(auth);
+                        showToast('لا يوجد ملف شخصي لهذا الحساب، أنشئ حساباً جديداً', 'error');
+                        switchAuthTab('register');
                         return;
                     }
-                } else {
-                    existing.passwordHash = passwordHash;
-                    if (firebaseAuthUser) {
-                        try {
-                            await updateDoc(userDocRef(existing.id), { passwordHash });
-                        } catch (err) {
-                            console.warn('Could not migrate legacy password:', err);
-                        }
+                    authenticatedUser = snap.data();
+                } catch (err) {
+                    console.error('Login error:', err);
+                    if (err.code === 'auth/too-many-requests') {
+                        showToast('محاولات كثيرة، انتظر قليلاً ثم حاول مرة أخرى', 'error');
+                    } else {
+                        showToast('رقم الموبايل أو كلمة المرور غير صحيحة', 'error');
                     }
+                    return;
                 }
-
-                authenticatedUser = existing;
             }
 
             state.currentUser = authenticatedUser;
@@ -3027,14 +3036,6 @@
             state.pendingIdOcrImageUrl = '';
             state.pendingIdAspect = 0;
             hideIdVerifyStatus();
-
-            if (firebaseAuthUser) {
-                try {
-                    await setDoc(sessionDocRef(), authenticatedUser);
-                } catch (err) {
-                    console.warn('Could not save session to Firestore:', err);
-                }
-            }
 
             document.getElementById('auth-form').reset();
             document.getElementById('id-upload-placeholder').classList.remove('hidden');
@@ -3071,14 +3072,8 @@
         }
 
         async function logoutUser() {
+            try { await signOut(auth); } catch (err) { console.warn('Sign out warning:', err); }
             state.currentUser = null;
-            if (firebaseAuthUser) {
-                try {
-                    await deleteDoc(sessionDocRef());
-                } catch (err) {
-                    console.warn('Could not clear session doc:', err);
-                }
-            }
             closeProfileModal();
             renderAll();
             showToast('تم تسجيل الخروج من الحساب', 'info');
@@ -3087,8 +3082,6 @@
         // ==========================================================
         // 9B. USERS DATABASE DIRECTORY (ADMIN VIEW) & CASCADE DELETE
         // ==========================================================
-        const ADMIN_ACCESS_PIN = '0333';
-
         function updateUsersBadge() {
             const badge = document.getElementById('badge-total-users');
             if (badge) badge.textContent = state.users.length;
@@ -3130,16 +3123,7 @@
 
         function unlockUsersDatabase(e) {
             e.preventDefault();
-            const entered = document.getElementById('admin-pin-input').value.trim();
-            if (entered === ADMIN_ACCESS_PIN) {
-                state.isAdminUnlocked = true;
-                document.getElementById('users-db-lock-screen').classList.add('hidden');
-                document.getElementById('users-db-content').classList.remove('hidden');
-                renderUsersDatabaseList();
-                showToast('تم فتح قاعدة بيانات المستخدمين بنجاح', 'success');
-            } else {
-                showToast('رمز الإدارة غير صحيح', 'error');
-            }
+            showToast('الدخول للإدارة بحساب أدمن مسجّل فقط (لا يوجد رمز مرور)', 'info');
         }
 
         function setUsersRoleFilter(filter) {
