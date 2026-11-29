@@ -845,6 +845,7 @@
             authRole: 'passenger',
             pendingIdPhotoDataUrl: '',
             pendingIdOcrImageUrl: '',
+            pendingIdOcrCropUrl: '',
             pendingIdAspect: 0,
             isVerifyingId: false,
             afterAuthCallback: null,
@@ -2753,30 +2754,30 @@
             hideIdVerifyStatus();
 
             const reader = new FileReader();
-            reader.onload = (e) => {
-                const img = new Image();
-                img.onload = () => {
-                    try {
-                        state.pendingIdAspect = img.width / img.height;
-
-                        const thumbWidth = 520;
-                        const thumbScale = Math.min(1, thumbWidth / img.width);
-                        const thumbCanvas = document.createElement('canvas');
-                        thumbCanvas.width = Math.round(img.width * thumbScale);
-                        thumbCanvas.height = Math.round(img.height * thumbScale);
-                        thumbCanvas.getContext('2d').drawImage(img, 0, 0, thumbCanvas.width, thumbCanvas.height);
-                        const compressedDataUrl = thumbCanvas.toDataURL('image/jpeg', 0.75);
-                        state.pendingIdPhotoDataUrl = compressedDataUrl;
-
-                        const maxDim = 1500;
-                        const ocrScale = Math.min(1.5, maxDim / Math.max(img.width, img.height));
+                        // 2. High-resolution contrast-enhanced grayscale image for OCR
+                        const maxDim = 1800;
+                        const ocrScale = Math.min(2.0, maxDim / Math.max(img.width, img.height));
                         const ocrCanvas = document.createElement('canvas');
                         ocrCanvas.width = Math.round(img.width * ocrScale);
                         ocrCanvas.height = Math.round(img.height * ocrScale);
                         const ctx = ocrCanvas.getContext('2d');
-                        ctx.filter = 'grayscale(100%) contrast(155%) brightness(105%)';
+                        ctx.filter = 'grayscale(100%) contrast(175%) brightness(105%)';
                         ctx.drawImage(img, 0, 0, ocrCanvas.width, ocrCanvas.height);
                         state.pendingIdOcrImageUrl = ocrCanvas.toDataURL('image/png');
+
+                        // 3. Zoomed center-crop image (helps when ID card is photographed from a distance on a desk)
+                        const cropX = Math.round(img.width * 0.15);
+                        const cropY = Math.round(img.height * 0.20);
+                        const cropW = Math.round(img.width * 0.70);
+                        const cropH = Math.round(img.height * 0.60);
+                        const cropScale = Math.min(2.4, 1600 / Math.max(cropW, cropH));
+                        const cropCanvas = document.createElement('canvas');
+                        cropCanvas.width = Math.round(cropW * cropScale);
+                        cropCanvas.height = Math.round(cropH * cropScale);
+                        const cropCtx = cropCanvas.getContext('2d');
+                        cropCtx.filter = 'grayscale(100%) contrast(185%) brightness(105%)';
+                        cropCtx.drawImage(img, cropX, cropY, cropW, cropH, 0, 0, cropCanvas.width, cropCanvas.height);
+                        state.pendingIdOcrCropUrl = cropCanvas.toDataURL('image/png');
 
                         document.getElementById('id-upload-preview').src = compressedDataUrl;
                         document.getElementById('id-upload-placeholder').classList.add('hidden');
@@ -2835,50 +2836,7 @@
             const month = Number(id.slice(3, 5));
             const day = Number(id.slice(5, 7));
             const gov = id.slice(7, 9);
-
-            const birth = new Date(year, month - 1, day);
-            const validDate =
-                birth.getFullYear() === year &&
-                birth.getMonth() === month - 1 &&
-                birth.getDate() === day &&
-                birth <= new Date();
-            if (!validDate) return null;
-            if (!EGY_GOV_CODES.has(gov)) return null;
-
-            const now = new Date();
-            let age = now.getFullYear() - year;
-            if (now < new Date(now.getFullYear(), month - 1, day)) age--;
-
-            return { nationalId: id, birthDate: birth, age, gender: Number(id[12]) % 2 === 1 ? 'male' : 'female' };
-        }
-
-        function findEgyptianNationalId(text) {
-            const candidates = text.match(/[23](?:[\s.\-]?\d){13}/g) || [];
-            for (const c of candidates) {
-                const parsed = validateEgyptianNationalId(c.replace(/\D/g, ''));
-                if (parsed) return parsed;
-            }
-            return null;
-        }
-
-        async function verifyIdCardLocallyWithOCR(ocrImageUrl, onProgress, imageAspect) {
-            if (typeof imageAspect === 'number' && imageAspect > 0 && (imageAspect < 1.25 || imageAspect > 2.1)) {
-                return {
-                    isIdCard: false,
-                    reason: 'شكل الصورة لا يطابق البطاقة الشخصية. صوّر البطاقة بشكل أفقي وبحيث تملأ الصورة.'
-                };
-            }
-
-            const TesseractLib = await ensureTesseractLoaded();
-            const result = await TesseractLib.recognize(ocrImageUrl, 'ara+eng', {
-                logger: (m) => {
-                    if (m.status === 'recognizing text' && typeof onProgress === 'function') {
-                        onProgress(Math.round((m.progress || 0) * 100));
-                    }
-                }
-            });
-
-            const rawText = result?.data?.text || '';
+        function scoreEgyptianIdOcrText(rawText) {
             const westernText = toWesternDigits(rawText);
 
             const normalized = westernText
@@ -2890,37 +2848,80 @@
 
             let score = 0;
 
+            // 1) Structurally valid 14-digit Egyptian National ID
             const idInfo = findEgyptianNationalId(westernText);
             if (idInfo) score += 3;
 
+            // 2) Official multi-word phrases
             const phrases = ['جمهوريه مصر', 'مصر العربيه', 'بطاقه تحقيق', 'تحقيق الشخصيه', 'الرقم القومي'];
             const phraseHits = phrases.filter(p => normalized.includes(p)).length;
             score += Math.min(phraseHits, 2) * 2;
 
-            const words = ['جمهوريه', 'العربيه', 'بطاقه', 'تحقيق', 'الشخصيه', 'القومي', 'مسلم', 'مسيحي', 'الديانه', 'الوظيفه'];
+            // 3) Single official words & governorates
+            const words = ['جمهوريه', 'العربيه', 'بطاقه', 'تحقيق', 'الشخصيه', 'القومي', 'مسلم', 'مسيحي', 'الديانه', 'الوظيفه', 'مركز', 'قسم', 'الجيزه', 'القاهره', 'الاسكندريه'];
             const wordHits = words.filter(w => normalized.includes(w)).length;
             score += Math.min(wordHits, 3);
 
+            // 4) Factory serial (2 letters + 7 digits, e.g. KN3507224)
             const compact = westernText.replace(/[^A-Za-z0-9]/g, '');
-            if (/[A-Z]{2}\d{7}/.test(compact)) score += 1;
+            if (/[A-Z]{2}\d{7}/.test(compact)) score += 2;
 
-            if (score < 3) {
+            return { score, idInfo };
+        }
+
+        async function verifyIdCardLocallyWithOCR(ocrImageUrl, onProgress, imageAspect, cropImageUrl = '') {
+            if (typeof imageAspect === 'number' && imageAspect > 0 && (imageAspect < 0.45 || imageAspect > 2.3)) {
                 return {
                     isIdCard: false,
-                    reason: 'لم نتمكن من التعرف على بطاقة شخصية مصرية في الصورة. صوّر الوجه الأمامي للبطاقة بإضاءة جيدة ومن غير انعكاس.'
+                    reason: 'نسبة أبعاد الصورة غير مناسبة. صوّر البطاقة بوضوح.'
                 };
             }
 
-            if (idInfo && idInfo.age < 18) {
+            const TesseractLib = await ensureTesseractLoaded();
+
+            // Pass 1: Full image OCR
+            const result1 = await TesseractLib.recognize(ocrImageUrl, 'ara+eng', {
+                logger: (m) => {
+                    if (m.status === 'recognizing text' && typeof onProgress === 'function') {
+                        onProgress(Math.round((m.progress || 0) * 60));
+                    }
+                }
+            });
+
+            let best = scoreEgyptianIdOcrText(result1?.data?.text || '');
+
+            // Pass 2: Zoomed center-crop OCR if card was photographed from a distance
+            if (best.score < 3 && cropImageUrl) {
+                const result2 = await TesseractLib.recognize(cropImageUrl, 'ara+eng', {
+                    logger: (m) => {
+                        if (m.status === 'recognizing text' && typeof onProgress === 'function') {
+                            onProgress(60 + Math.round((m.progress || 0) * 40));
+                        }
+                    }
+                });
+                const second = scoreEgyptianIdOcrText(result2?.data?.text || '');
+                if (second.score > best.score) {
+                    best = second;
+                }
+            }
+
+            if (best.score < 3) {
+                return {
+                    isIdCard: false,
+                    reason: 'لم نتمكن من التعرف على بطاقة شخصية مصرية في الصورة. قرّب الكاميرا من البطاقة وصوّرها بإضاءة جيدة.'
+                };
+            }
+
+            if (best.idInfo && best.idInfo.age < 18) {
                 return { isIdCard: false, reason: 'يجب أن يكون عمرك 18 سنة أو أكثر لاستخدام التطبيق.' };
             }
 
             return {
                 isIdCard: true,
                 reason: 'تم التحقق من البطاقة الشخصية',
-                nationalId: idInfo?.nationalId || null,
-                age: idInfo?.age ?? null,
-                score
+                nationalId: best.idInfo?.nationalId || null,
+                age: best.idInfo?.age ?? null,
+                score: best.score
             };
         }
 
@@ -2959,7 +2960,7 @@
                 try {
                     const verification = await verifyIdCardLocallyWithOCR(state.pendingIdOcrImageUrl, (pct) => {
                         showIdVerifyStatus('loading', `جاري فحص وقراءة بيانات البطاقة... (${pct}%)`);
-                    }, state.pendingIdAspect);
+                    }, state.pendingIdAspect, state.pendingIdOcrCropUrl);
 
                     if (!verification.isIdCard) {
                         showIdVerifyStatus('error', escapeHtml(verification.reason));
@@ -3034,6 +3035,7 @@
             state.currentUser = authenticatedUser;
             state.pendingIdPhotoDataUrl = '';
             state.pendingIdOcrImageUrl = '';
+            state.pendingIdOcrCropUrl = '';
             state.pendingIdAspect = 0;
             hideIdVerifyStatus();
 
